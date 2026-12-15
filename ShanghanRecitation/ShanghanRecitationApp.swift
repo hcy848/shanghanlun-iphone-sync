@@ -31,6 +31,55 @@ struct Article: Codable, Identifiable, Hashable {
     }
 }
 
+// MARK: - 颜色工具 + 胶带标记
+func colorFromHex(_ hex: String) -> UIColor {
+    var h = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+    if h.hasPrefix("#") { h.removeFirst() }
+    var rgb: UInt64 = 0
+    Scanner(string: h).scanHexInt64(&rgb)
+    let r = CGFloat((rgb >> 16) & 0xFF) / 255
+    let g = CGFloat((rgb >> 8) & 0xFF) / 255
+    let b = CGFloat(rgb & 0xFF) / 255
+    return UIColor(red: r, green: g, blue: b, alpha: 1)
+}
+func hexFromColor(_ color: UIColor) -> String {
+    var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    color.getRed(&r, green: &g, blue: &b, alpha: &a)
+    return String(format: "#%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
+}
+let tapePresets: [(name: String, hex: String)] = [
+    ("暖黄", "#F2C14E"), ("藕粉", "#E89B9B"), ("薄荷", "#7FC8A9"),
+    ("天青", "#7FB3D5"), ("丁香", "#B39DDB"), ("石墨", "#7A7A7A"),
+    ("朱红", "#D9605B"), ("藏青", "#4A6FA5")
+]
+
+/// 胶带标记：按原文字符位置定位（UTF-16 偏移），跨设备遮住同一段文字，走云同步
+struct TapeMark: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    var articleID: String = ""
+    var loc: Int = 0            // 原文 UTF-16 起始位置
+    var length: Int = 0         // 覆盖字符数（UTF-16）
+    var colorHex: String = "#F2C14E"
+    var revealed: Bool = false  // true=已揭开，露出原文
+    var ts: Int64 = 0           // LWW 时间戳
+    enum CodingKeys: String, CodingKey { case id, articleID, loc, length, colorHex, revealed, ts }
+    init() {}
+    init(articleID: String, loc: Int, length: Int, colorHex: String) {
+        self.id = UUID(); self.articleID = articleID; self.loc = loc; self.length = length
+        self.colorHex = colorHex; self.ts = Int64(Date().timeIntervalSince1970 * 1000)
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        articleID = try c.decodeIfPresent(String.self, forKey: .articleID) ?? ""
+        loc = try c.decodeIfPresent(Int.self, forKey: .loc) ?? 0
+        length = try c.decodeIfPresent(Int.self, forKey: .length) ?? 0
+        colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#F2C14E"
+        revealed = try c.decodeIfPresent(Bool.self, forKey: .revealed) ?? false
+        ts = try c.decodeIfPresent(Int64.self, forKey: .ts) ?? 0
+    }
+}
+
 /// LWW 操作值：时间戳(毫秒)决定胜负；on=true 勾选 / false 取消
 struct OpValue: Codable, Equatable { let ts: Int64; let on: Bool }
 /// LWW 挖空值：时间戳(毫秒)；frags 为空表示删除挖空
@@ -80,15 +129,17 @@ struct StudyData: Codable {
     var ebbinghaus: [String: EbbinghausProgress] = [:]
     // 背诵位置（走同步）：dayKey -> 翻到的条数索引
     var studyPos: [String: PosOp] = [:]
+    // 胶带标记（走同步）：tape id -> 标记（按字符定位，跨设备一致）
+    var tapes: [String: TapeMark] = [:]
 
     enum CodingKeys: String, CodingKey {
-        case tasksByDay, clozes, taskOps, clozeOps, ebbinghaus, studyPos
+        case tasksByDay, clozes, taskOps, clozeOps, ebbinghaus, studyPos, tapes
     }
 
     /// 自定义 init(from:) 后需显式保留无参构造（StudyStore 里 StudyData() 用）
     init() {
         self.tasksByDay = [:]; self.clozes = [:]; self.taskOps = [:]; self.clozeOps = [:]
-        self.ebbinghaus = [:]; self.studyPos = [:]
+        self.ebbinghaus = [:]; self.studyPos = [:]; self.tapes = [:]
     }
 
     /// 兼容旧格式备份/云端 JSON：缺失的新字段用默认值，避免解码失败
@@ -100,6 +151,7 @@ struct StudyData: Codable {
         clozeOps = try c.decodeIfPresent([String: ClozeOpValue].self, forKey: .clozeOps) ?? [:]
         ebbinghaus = try c.decodeIfPresent([String: EbbinghausProgress].self, forKey: .ebbinghaus) ?? [:]
         studyPos = try c.decodeIfPresent([String: PosOp].self, forKey: .studyPos) ?? [:]
+        tapes = try c.decodeIfPresent([String: TapeMark].self, forKey: .tapes) ?? [:]
     }
 
     /// 把尚未进入日志的旧数据用 ts=0 迁移进来（不丢历史）
@@ -146,6 +198,14 @@ func splitFragments(_ text: String) -> [String] {
 final class StudyStore: ObservableObject {
     @Published private(set) var articles: [Article] = []
     @Published var data = StudyData() { didSet { save(); scheduleCloudPush() } }
+
+    // 显示设置（本机保存，不走云同步）
+    @Published var bodyFontSize: Double {
+        didSet { UserDefaults.standard.set(bodyFontSize, forKey: "shanghan.fontSize") }
+    }
+    @Published var tapeColorHex: String {
+        didSet { UserDefaults.standard.set(tapeColorHex, forKey: "shanghan.tapeColor") }
+    }
 
     private let fileName = "shanghan-study-data.json"
 
@@ -201,6 +261,11 @@ final class StudyStore: ObservableObject {
     }
 
     init() {
+        let ud = UserDefaults.standard
+        let savedFont = ud.double(forKey: "shanghan.fontSize")
+        self.bodyFontSize = savedFont > 0 ? savedFont : 20
+        let savedColor = ud.string(forKey: "shanghan.tapeColor") ?? ""
+        self.tapeColorHex = savedColor.isEmpty ? tapePresets[0].hex : savedColor
         if let url = Bundle.main.url(forResource: "records", withExtension: "json"),
            let raw = try? Data(contentsOf: url),
            let decoded = try? JSONDecoder().decode([Article].self, from: raw) {
@@ -213,6 +278,23 @@ final class StudyStore: ObservableObject {
         if legacyPos > 0 && data.studyPos[todayKey] == nil {
             data.studyPos[todayKey] = PosOp(ts: 0, idx: legacyPos)
         }
+    }
+
+    // MARK: 胶带（走云同步，按字符定位，跨设备一致）
+    func tapes(for id: String) -> [TapeMark] {
+        data.tapes.values.filter { $0.articleID == id }.sorted { $0.loc < $1.loc }
+    }
+    func addTape(_ mark: TapeMark) {
+        var m = mark; m.ts = nowMs()
+        data.tapes[m.id.uuidString] = m
+    }
+    func toggleTape(_ key: String) {
+        guard var m = data.tapes[key] else { return }
+        m.revealed.toggle(); m.ts = nowMs()
+        data.tapes[key] = m
+    }
+    func clearTapes(for id: String) {
+        for (k, m) in data.tapes where m.articleID == id { data.tapes.removeValue(forKey: k) }
     }
 
     func article(_ id: String) -> Article? { articles.first { $0.id == id } }
@@ -436,6 +518,19 @@ extension StudyData {
             }
         }
         out.ebbinghaus = eb
+
+        // 胶带：按 id LWW（跨设备遮住同一段文字，揭开状态一并同步）
+        var tapes: [String: TapeMark] = [:]
+        for id in Set(ma.tapes.keys).union(mb.tapes.keys) {
+            let x = ma.tapes[id], y = mb.tapes[id]
+            switch (x, y) {
+            case (let a?, let b?): tapes[id] = a.ts >= b.ts ? a : b
+            case (let a?, nil): tapes[id] = a
+            case (nil, let b?): tapes[id] = b
+            default: break
+            }
+        }
+        out.tapes = tapes
 
         return out
     }
@@ -1086,66 +1181,249 @@ struct ReviewView: View {
 
 // MARK: - 今日背诵（逐条翻看）
 
+// MARK: - 胶带画布（CoreText 字符定位：直胶带 + 下划线揭示 + 手势）
+struct TapeArticleView: UIViewRepresentable {
+    let text: String
+    let fontSize: CGFloat
+    let marks: [TapeMark]
+    let color: UIColor
+    let articleID: String
+    let onAdd: (TapeMark) -> Void
+    let onToggle: (String) -> Void
+    let onSwipe: (Int) -> Void
+
+    func makeUIView(context: Context) -> TapeArticleCore { TapeArticleCore() }
+    func updateUIView(_ v: TapeArticleCore, context: Context) {
+        v.text = text; v.fontSize = fontSize; v.marks = marks
+        v.tapeColor = color; v.articleID = articleID
+        v.onAdd = onAdd; v.onToggle = onToggle; v.onSwipe = onSwipe
+    }
+}
+
+final class TapeArticleCore: UIView {
+    var text: String = "" { didSet { relayout() } }
+    var fontSize: CGFloat = 20 { didSet { relayout() } }
+    var marks: [TapeMark] = [] { didSet { setNeedsDisplay() } }
+    var tapeColor: UIColor = .systemYellow
+    var articleID: String = ""
+    var onAdd: ((TapeMark) -> Void)?
+    var onToggle: ((String) -> Void)?
+    var onSwipe: ((Int) -> Void)?
+
+    private var ctFrame: CTFrame?
+    private var lineOrigins: [CGPoint] = []
+    private var lineRanges: [NSRange] = []
+    private var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+    private var dragStart: CGPoint?
+    private var dragMoved = false
+    private var swipeConsumed = false
+
+    override init(frame: CGRect) { super.init(frame: frame); commonInit() }
+    required init?(coder: NSCoder) { super.init(coder: coder); commonInit() }
+    private func commonInit() {
+        backgroundColor = .clear; isOpaque = false
+        isUserInteractionEnabled = true; isMultipleTouchEnabled = false
+    }
+    override func layoutSubviews() { super.layoutSubviews(); relayout() }
+
+    private func relayout() {
+        guard bounds.width > 1, !text.isEmpty else { ctFrame = nil; setNeedsDisplay(); return }
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 10; para.lineBreakMode = .byCharWrapping
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .regular, design: .serif)
+        ascent = font.ascender; descent = font.descender; leading = font.leading
+        let attr = NSAttributedString(string: text, attributes: [.font: font, .paragraphStyle: para])
+        let setter = CTFramesetterCreateWithAttributedString(attr as CFAttributedString)
+        let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: attr.length),
+                                             CGPath(rect: bounds, transform: nil), nil)
+        ctFrame = frame
+        let lines = CTFrameGetLines(frame) as! [CTLine]
+        lineOrigins = [CGPoint](repeating: .zero, count: lines.count)
+        CTFrameGetLineOrigins(frame, CFRange(location: 0, length: lines.count), &lineOrigins)
+        lineRanges = lines.map { let r = CTLineGetStringRange($0); return NSRange(location: r.location, length: r.length) }
+        setNeedsDisplay()
+    }
+
+    private func rects(for range: NSRange) -> [CGRect] {
+        guard let frame = ctFrame else { return [] }
+        let lines = CTFrameGetLines(frame) as! [CTLine]
+        let h = ascent - descent + 6
+        var out: [CGRect] = []
+        for (i, line) in lines.enumerated() {
+            let lr = lineRanges[i]
+            let a = max(range.location, lr.location)
+            let b = min(range.location + range.length, lr.location + lr.length)
+            if a >= b { continue }
+            let x1 = CTLineGetOffsetForStringIndex(line, a, nil)
+            let x2 = CTLineGetOffsetForStringIndex(line, b, nil)
+            let o = lineOrigins[i]
+            out.append(CGRect(x: o.x + x1, y: o.y + descent - 3,
+                              width: max(2, x2 - x1), height: h))
+        }
+        return out
+    }
+
+    private func charIndex(at p: CGPoint) -> Int? {
+        guard let frame = ctFrame else { return nil }
+        let lines = CTFrameGetLines(frame) as! [CTLine]
+        let ctY = bounds.height - p.y
+        for (i, lr) in lineRanges.enumerated() where i < lines.count {
+            let o = lineOrigins[i]
+            if ctY >= o.y + descent - 8 && ctY <= o.y + ascent + 8 {
+                let idx = CTLineGetStringIndexForPosition(lines[i], CGPoint(x: p.x - o.x, y: ctY - o.y))
+                if idx >= 0 && idx <= text.utf16.count { return idx }
+                return lr.location
+            }
+        }
+        return nil
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: bounds.height); ctx.scaleBy(x: 1, y: -1)
+        for m in marks {
+            let rs = rects(for: NSRange(location: m.loc, length: m.length))
+            if rs.isEmpty { continue }
+            let col = colorFromHex(m.colorHex)
+            if m.revealed {
+                ctx.setStrokeColor(col.withAlphaComponent(0.55).cgColor)
+                ctx.setLineWidth(2); ctx.setLineCap(.round)
+                ctx.setLineDash(phase: 0, lengths: [5, 4])
+                for r in rs {
+                    let y = r.minY + 1
+                    ctx.move(to: CGPoint(x: r.minX, y: y)); ctx.addLine(to: CGPoint(x: r.maxX, y: y)); ctx.strokePath()
+                }
+                ctx.setLineDash(phase: 0, lengths: [])
+            } else {
+                ctx.setFillColor(col.cgColor)
+                for r in rs { ctx.addPath(CGPath(roundedRect: r, cornerWidth: 3, cornerHeight: 3, transform: nil)) }
+                ctx.fillPath()
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touches.first else { return }
+        dragStart = t.location(in: self); dragMoved = false; swipeConsumed = false
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touches.first, let st = dragStart else { return }
+        let p = t.location(in: self); let dx = p.x - st.x, dy = p.y - st.y
+        if !swipeConsumed && abs(dx) > 55 && abs(dx) > abs(dy) * 1.6 {
+            swipeConsumed = true; onSwipe?(dx < 0 ? 1 : -1)
+        }
+        if abs(dx) > 8 || abs(dy) > 8 { dragMoved = true }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = touches.first, let st = dragStart else { return }
+        let p = t.location(in: self)
+        if swipeConsumed { dragStart = nil; return }
+        if !dragMoved, hypot(p.x - st.x, p.y - st.y) < 12 {
+            if let idx = charIndex(at: p),
+               let hit = marks.first(where: { idx >= $0.loc && idx < $0.loc + $0.length }) {
+                onToggle?(hit.id.uuidString)
+            }
+        } else if let a = charIndex(at: st), let b = charIndex(at: p) {
+            let lo = min(a, b), hi = max(a, b)
+            onAdd?(TapeMark(articleID: articleID, loc: lo,
+                            length: max(1, hi - lo + 1), colorHex: hexFromColor(tapeColor)))
+        }
+        dragStart = nil
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { dragStart = nil }
+}
+
 struct StudyView: View {
     @EnvironmentObject private var store: StudyStore
     let ids: [String]
     let dayKey: String
     let onExit: () -> Void
     @State private var index: Int
+    @State private var showSettings = false
+    @State private var slideDir: Int = 1
 
     private var article: Article? { index < ids.count ? store.article(ids[index]) : nil }
     private func savePos() { store.setStudyPos(dayKey, index) }
+    private func go(_ delta: Int) {
+        let next = max(0, min(ids.count - 1, index + delta))
+        guard next != index else { return }
+        slideDir = delta
+        withAnimation(.easeInOut(duration: 0.28)) { index = next }
+        savePos()
+    }
 
     init(ids: [String], dayKey: String, initialIndex: Int, onExit: @escaping () -> Void) {
-        self.ids = ids
-        self.dayKey = dayKey
-        self.onExit = onExit
+        self.ids = ids; self.dayKey = dayKey; self.onExit = onExit
         _index = State(initialValue: initialIndex)
     }
 
     var body: some View {
         ZStack {
             PageBackground()
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 HStack {
                     Button("‹ 返回") { onExit() }.buttonStyle(.glass)
                     Spacer()
                     Text("今日背诵").font(.caption.weight(.semibold)).tracking(1)
                     Spacer()
-                    Text("\(min(index + 1, ids.count))/\(ids.count)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-
-                if let article {
-                    ScrollView {
-                        SoftCard {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(article.section.uppercased())
-                                    .font(.caption2.bold()).tracking(2).foregroundStyle(.secondary)
-                                Text("\(article.id).")
-                                    .font(.system(size: 40, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.green)
-                                if !article.formulas.isEmpty {
-                                    Text("方剂：" + article.formulas.joined(separator: "、"))
-                                        .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
-                                }
-                                Text(article.text)
-                                    .font(.system(size: 20, design: .serif)).lineSpacing(10)
-                                    .textSelection(.enabled)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                    HStack(spacing: 10) {
+                        Text("\(min(index + 1, ids.count))/\(ids.count)")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                            .buttonStyle(.glass)
                     }
-                    .frame(maxHeight: .infinity)
-                    .scrollBounceBehavior(.basedOnSize)
+                }
+                if let article {
+                    ZStack {
+                        ScrollView {
+                            SoftCard {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Text(article.section.uppercased())
+                                        .font(.caption2.bold()).tracking(2).foregroundStyle(.secondary)
+                                    Text("\(article.id).")
+                                        .font(.system(size: 40, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(.green)
+                                    if !article.formulas.isEmpty {
+                                        Text("方剂：" + article.formulas.joined(separator: "、"))
+                                            .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
+                                    }
+                                    Text("划过文字即遮挡 · 轻点揭开/盖回 · 左右滑动切换")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    ZStack(alignment: .topLeading) {
+                                        Text(article.text)
+                                            .font(.system(size: CGFloat(store.bodyFontSize), design: .serif))
+                                            .lineSpacing(10)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        TapeArticleView(
+                                            text: article.text,
+                                            fontSize: CGFloat(store.bodyFontSize),
+                                            marks: store.tapes(for: article.id),
+                                            color: colorFromHex(store.tapeColorHex),
+                                            articleID: article.id,
+                                            onAdd: { store.addTape($0) },
+                                            onToggle: { store.toggleTape($0) },
+                                            onSwipe: { go($0) }
+                                        )
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                    }
+                    .id(index)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: slideDir >= 0 ? .trailing : .leading).combined(with: .opacity),
+                        removal: .move(edge: slideDir >= 0 ? .leading : .trailing).combined(with: .opacity)))
 
                     HStack {
-                        Button("上一条") { index = max(0, index - 1); savePos() }
-                            .buttonStyle(.glass).disabled(index == 0)
+                        Button("‹ 上一条") { go(-1) }.buttonStyle(.glass).disabled(index == 0)
                         Spacer()
-                        Button("下一条") { if index < ids.count { index += 1 }; savePos() }
-                            .buttonStyle(.glass).disabled(index >= ids.count - 1)
+                        Button("下一条 ›") { go(1) }.buttonStyle(.glass).disabled(index >= ids.count - 1)
                     }
                 } else {
                     Spacer()
@@ -1155,6 +1433,59 @@ struct StudyView: View {
                 }
             }
             .padding()
+        }
+        .sheet(isPresented: $showSettings) {
+            DisplaySettingsView(clearArticleID: article?.id).environmentObject(store)
+        }
+    }
+}
+
+// MARK: - 显示与胶带设置
+struct DisplaySettingsView: View {
+    @EnvironmentObject private var store: StudyStore
+    @Environment(\.dismiss) private var dismiss
+    var clearArticleID: String? = nil
+    @State private var customColor: Color = .yellow
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("正文字号") {
+                    HStack {
+                        Text("字号")
+                        Slider(value: $store.bodyFontSize, in: 14...40, step: 1)
+                        Text("\(Int(store.bodyFontSize))").monospacedDigit().frame(width: 26)
+                    }
+                    Text("字号作用于背诵页正文，仅保存在本机。").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("胶带颜色") {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 46))], spacing: 10) {
+                        ForEach(tapePresets.indices, id: \.self) { i in
+                            let p = tapePresets[i]
+                            Button { store.tapeColorHex = p.hex } label: {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Color(uiColor: colorFromHex(p.hex)))
+                                    .frame(height: 36)
+                                    .overlay(RoundedRectangle(cornerRadius: 8)
+                                        .stroke(store.tapeColorHex == p.hex ? Color.primary : Color.clear, lineWidth: 3))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    ColorPicker("自定义颜色", selection: $customColor)
+                        .onChange(of: customColor) { _, c in store.tapeColorHex = hexFromColor(UIColor(c)) }
+                    Text("划过文字即可遮挡；轻点遮挡处揭开，再点盖回。左右滑动可切换上一条/下一条。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let id = clearArticleID, !store.tapes(for: id).isEmpty {
+                    Section {
+                        Button("清除本篇胶带", role: .destructive) { store.clearTapes(for: id) }
+                    }
+                }
+            }
+            .navigationTitle("显示与胶带")
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
+            .onAppear { customColor = Color(uiColor: colorFromHex(store.tapeColorHex)) }
         }
     }
 }
