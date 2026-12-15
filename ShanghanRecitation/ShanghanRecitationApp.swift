@@ -50,6 +50,9 @@ struct StudyData: Codable {
         case tasksByDay, clozes, taskOps, clozeOps
     }
 
+    /// 自定义 init(from:) 后需显式保留无参构造（StudyStore 里 StudyData() 用）
+    init() { self.tasksByDay = [:]; self.clozes = [:]; self.taskOps = [:]; self.clozeOps = [:] }
+
     /// 兼容旧格式备份/云端 JSON：缺失的新字段用默认值，避免解码失败
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
