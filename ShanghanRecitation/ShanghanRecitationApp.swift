@@ -35,6 +35,37 @@ struct Article: Codable, Identifiable, Hashable {
 struct OpValue: Codable, Equatable { let ts: Int64; let on: Bool }
 /// LWW 挖空值：时间戳(毫秒)；frags 为空表示删除挖空
 struct ClozeOpValue: Codable, Equatable { let ts: Int64; let frags: [String] }
+/// LWW 背诵位置：时间戳(毫秒) + 翻到的条数索引
+struct PosOp: Codable, Equatable { let ts: Int64; let idx: Int }
+/// 艾宾浩斯进度：firstDay=首次加入背诵日；doneSteps=已完成的复习节点索引(0...5)
+struct EbbinghausProgress: Codable, Equatable { var firstDay: String; var doneSteps: [Int]; var ts: Int64 }
+
+/// 艾宾浩斯复习节点（紧凑版，15 天备考）：第 1/2/3/5/8/13 天
+let ebbinghausSteps = [1, 2, 3, 5, 8, 13]
+let ebbinghausStepLabels = ["第1天", "第2天", "第3天", "第5天", "第8天", "第13天"]
+/// 今日到期复习项：条文 id、节点索引、逾期天数
+struct DueReview { let id: String; let step: Int; let overdue: Int }
+
+// MARK: - 日期工具（艾宾浩斯用）
+func ymdString(_ d: Date) -> String {
+    let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian)
+    f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: d)
+}
+func dateFromYMD(_ str: String) -> Date? {
+    let f = DateFormatter(); f.calendar = Calendar(identifier: .gregorian)
+    f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
+    return f.date(from: str)
+}
+func addingDays(_ str: String, _ n: Int) -> String {
+    guard let d = dateFromYMD(str) else { return str }
+    let next = Calendar.current.date(byAdding: .day, value: n, to: d) ?? d
+    return ymdString(next)
+}
+func daysBetween(_ from: String, _ to: String) -> Int {
+    guard let a = dateFromYMD(from), let b = dateFromYMD(to) else { return 0 }
+    return Calendar.current.dateComponents([.day], from: a, to: b).day ?? 0
+}
 
 struct StudyData: Codable {
     // 沿用旧字段名，兼容此前备份
@@ -45,13 +76,20 @@ struct StudyData: Codable {
     var taskOps: [String: [String: OpValue]] = [:]
     // 同步操作日志（LWW）：条文id -> 挖空操作
     var clozeOps: [String: ClozeOpValue] = [:]
+    // 艾宾浩斯复习进度：条文id -> 进度（走同步）
+    var ebbinghaus: [String: EbbinghausProgress] = [:]
+    // 背诵位置（走同步）：dayKey -> 翻到的条数索引
+    var studyPos: [String: PosOp] = [:]
 
     enum CodingKeys: String, CodingKey {
-        case tasksByDay, clozes, taskOps, clozeOps
+        case tasksByDay, clozes, taskOps, clozeOps, ebbinghaus, studyPos
     }
 
     /// 自定义 init(from:) 后需显式保留无参构造（StudyStore 里 StudyData() 用）
-    init() { self.tasksByDay = [:]; self.clozes = [:]; self.taskOps = [:]; self.clozeOps = [:] }
+    init() {
+        self.tasksByDay = [:]; self.clozes = [:]; self.taskOps = [:]; self.clozeOps = [:]
+        self.ebbinghaus = [:]; self.studyPos = [:]
+    }
 
     /// 兼容旧格式备份/云端 JSON：缺失的新字段用默认值，避免解码失败
     init(from decoder: Decoder) throws {
@@ -60,6 +98,8 @@ struct StudyData: Codable {
         clozes = try c.decodeIfPresent([String: [String]].self, forKey: .clozes) ?? [:]
         taskOps = try c.decodeIfPresent([String: [String: OpValue]].self, forKey: .taskOps) ?? [:]
         clozeOps = try c.decodeIfPresent([String: ClozeOpValue].self, forKey: .clozeOps) ?? [:]
+        ebbinghaus = try c.decodeIfPresent([String: EbbinghausProgress].self, forKey: .ebbinghaus) ?? [:]
+        studyPos = try c.decodeIfPresent([String: PosOp].self, forKey: .studyPos) ?? [:]
     }
 
     /// 把尚未进入日志的旧数据用 ts=0 迁移进来（不丢历史）
@@ -71,6 +111,17 @@ struct StudyData: Codable {
         }
         for (id, frags) in clozes where clozeOps[id] == nil {
             clozeOps[id] = ClozeOpValue(ts: 0, frags: frags)
+        }
+        // 历史勾选记录推断艾宾浩斯首次学习日（取最早日期），让旧数据也能进入复习计划
+        var firsts: [String: String] = [:]
+        for (day, ids) in tasksByDay {
+            for id in ids {
+                if let cur = firsts[id] { if day < cur { firsts[id] = day } }
+                else { firsts[id] = day }
+            }
+        }
+        for (id, day) in firsts where ebbinghaus[id] == nil {
+            ebbinghaus[id] = EbbinghausProgress(firstDay: day, doneSteps: [], ts: 0)
         }
     }
 }
@@ -124,6 +175,31 @@ final class StudyStore: ObservableObject {
     /// 有记录的天数（倒序）
     var recordedDays: [String] { Array(data.tasksByDay.keys.sorted().reversed()) }
 
+    /// 今日艾宾浩斯到期复习（每条取最早未完成且已到期的节点）
+    var ebbinghausDue: [DueReview] {
+        let today = todayKey
+        var res: [DueReview] = []
+        for (id, p) in data.ebbinghaus {
+            for (i, off) in ebbinghausSteps.enumerated() where !p.doneSteps.contains(i) {
+                let target = addingDays(p.firstDay, off)
+                if target <= today {
+                    res.append(DueReview(id: id, step: i, overdue: daysBetween(target, today)))
+                    break
+                }
+            }
+        }
+        return res.sorted { $0.overdue == $1.overdue ? $0.id < $1.id : $0.overdue > $1.overdue }
+    }
+
+    func studyPos(for day: String) -> Int { data.studyPos[day]?.idx ?? 0 }
+    func setStudyPos(_ day: String, _ pos: Int) { data.studyPos[day] = PosOp(ts: nowMs(), idx: pos) }
+    func markEbbinghausDone(_ id: String, step: Int) {
+        guard var p = data.ebbinghaus[id] else { return }
+        if !p.doneSteps.contains(step) { p.doneSteps.append(step) }
+        p.ts = nowMs()
+        data.ebbinghaus[id] = p
+    }
+
     init() {
         if let url = Bundle.main.url(forResource: "records", withExtension: "json"),
            let raw = try? Data(contentsOf: url),
@@ -131,6 +207,12 @@ final class StudyStore: ObservableObject {
             articles = decoded
         }
         load()
+        // 迁移旧本机背诵位置到同步字段（保留上次位置，且两台可共享）
+        let legacyKey = "shanghan.study.pos.\(todayKey)"
+        let legacyPos = UserDefaults.standard.integer(forKey: legacyKey)
+        if legacyPos > 0 && data.studyPos[todayKey] == nil {
+            data.studyPos[todayKey] = PosOp(ts: 0, idx: legacyPos)
+        }
     }
 
     func article(_ id: String) -> Article? { articles.first { $0.id == id } }
@@ -186,6 +268,10 @@ final class StudyStore: ObservableObject {
         var dayOps = data.taskOps[todayKey] ?? [:]
         dayOps[article.id] = OpValue(ts: nowMs(), on: on)
         data.taskOps[todayKey] = dayOps
+        // 首次勾选即记录艾宾浩斯起点
+        if on && data.ebbinghaus[article.id] == nil {
+            data.ebbinghaus[article.id] = EbbinghausProgress(firstDay: todayKey, doneSteps: [], ts: nowMs())
+        }
         data.migrateOpsFromLegacy()
     }
 
@@ -319,6 +405,37 @@ extension StudyData {
         var cl: [String: [String]] = [:]
         for (id, op) in clozeOps where !op.frags.isEmpty { cl[id] = op.frags }
         out.clozes = cl
+
+        // 背诵位置：按天 LWW
+        var pos: [String: PosOp] = [:]
+        for day in Set(ma.studyPos.keys).union(mb.studyPos.keys) {
+            let x = ma.studyPos[day], y = mb.studyPos[day]
+            switch (x, y) {
+            case (let a?, let b?): pos[day] = a.ts >= b.ts ? a : b
+            case (let a?, nil): pos[day] = a
+            case (nil, let b?): pos[day] = b
+            default: break
+            }
+        }
+        out.studyPos = pos
+
+        // 艾宾浩斯：增长型合并（firstDay 取最早、doneSteps 取并集，节点完成不互相覆盖）
+        var eb: [String: EbbinghausProgress] = [:]
+        for id in Set(ma.ebbinghaus.keys).union(mb.ebbinghaus.keys) {
+            let x = ma.ebbinghaus[id], y = mb.ebbinghaus[id]
+            switch (x, y) {
+            case (let a?, let b?):
+                var m = a.ts >= b.ts ? a : b
+                m.firstDay = min(a.firstDay, b.firstDay)
+                m.doneSteps = Array(Set(a.doneSteps).union(b.doneSteps)).sorted()
+                m.ts = max(a.ts, b.ts)
+                eb[id] = m
+            case (let a?, nil): eb[id] = a
+            case (nil, let b?): eb[id] = b
+            default: break
+            }
+        }
+        out.ebbinghaus = eb
 
         return out
     }
@@ -458,6 +575,11 @@ struct EmptyStateView: View {
 struct TodayView: View {
     @EnvironmentObject private var store: StudyStore
     @State private var showingStudy = false
+    @State private var selectedDate = Date()
+
+    private var selectedDayKey: String { ymdString(selectedDate) }
+    private var selectedIDs: [String] { store.idsOnDay(selectedDayKey) }
+    private var selectedArticles: [Article] { selectedIDs.compactMap { store.article($0) } }
 
     var body: some View {
         NavigationStack {
@@ -467,11 +589,14 @@ struct TodayView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         SoftCard {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("今日背诵").font(.caption.weight(.bold)).tracking(2).foregroundStyle(.green)
+                                Text("背诵日期").font(.caption.weight(.bold)).tracking(2).foregroundStyle(.green)
+                                DatePicker("日期", selection: $selectedDate, displayedComponents: .date)
+                                    .datePickerStyle(.compact)
                                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                    Text("\(store.todayIDs.count)")
+                                    Text("\(selectedIDs.count)")
                                         .font(.system(size: 42, weight: .semibold, design: .rounded))
-                                    Text("条已选").foregroundStyle(.secondary)
+                                    Text("条已选 · \(selectedDayKey == store.todayKey ? "今天" : "历史")")
+                                        .foregroundStyle(.secondary)
                                 }
                                 Button {
                                     showingStudy = true
@@ -480,25 +605,29 @@ struct TodayView: View {
                                         .frame(maxWidth: .infinity).padding(.vertical, 5)
                                 }
                                 .buttonStyle(.glassProminent)
-                                .disabled(store.todayArticles.isEmpty)
+                                .disabled(selectedArticles.isEmpty)
+                                if selectedDayKey != store.todayKey {
+                                    Button("回到今天") { selectedDate = Date() }
+                                        .buttonStyle(.glass)
+                                }
                             }
                         }
 
                         HStack {
-                            Text("今日清单").font(.title3.bold())
+                            Text("当日清单").font(.title3.bold())
                             Spacer()
                             NavigationLink("去添加") { LibraryView() }
                                 .font(.subheadline.weight(.semibold))
                         }
 
-                        if store.todayArticles.isEmpty {
+                        if selectedArticles.isEmpty {
                             EmptyStateView(
-                                title: "今天还没有安排",
+                                title: "这天还没有安排",
                                 symbol: "calendar.badge.plus",
-                                message: "去「条文」页搜索并勾选今天要背的内容。"
+                                message: "去「条文」页勾选要背的内容（加入今天）。"
                             )
                         } else {
-                            ForEach(store.todayArticles) { article in
+                            ForEach(selectedArticles) { article in
                                 ArticleRow(article: article, compact: true)
                             }
                         }
@@ -509,11 +638,10 @@ struct TodayView: View {
             .navigationTitle("伤寒论 · 日课")
             .navigationBarTitleDisplayMode(.large)
             .fullScreenCover(isPresented: $showingStudy) {
-                let key = "shanghan.study.pos.\(store.todayKey)"
-                let saved = UserDefaults.standard.integer(forKey: key)
                 StudyView(
-                    ids: store.todayIDs,
-                    initialIndex: min(max(0, saved), max(0, store.todayIDs.count - 1))
+                    ids: selectedIDs,
+                    dayKey: selectedDayKey,
+                    initialIndex: min(max(0, store.studyPos(for: selectedDayKey)), max(0, selectedIDs.count - 1))
                 ) { showingStudy = false }
                     .environmentObject(store)
             }
@@ -772,6 +900,8 @@ struct ReviewView: View {
     @State private var revealed = false
     @State private var startDate = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
     @State private var endDate = Date()
+    @State private var dueIndex = 0
+    @State private var ebbRevealed = false
 
     var body: some View {
         NavigationStack {
@@ -779,6 +909,8 @@ struct ReviewView: View {
                 PageBackground()
                 ScrollView {
                     VStack(spacing: 16) {
+                        ebbSection
+                        Divider()
                         Picker("模式", selection: $mode) {
                             Text("随机").tag(0)
                             Text("日期范围").tag(1)
@@ -804,6 +936,54 @@ struct ReviewView: View {
             }
             .navigationTitle("复习")
             .onAppear { rebuild() }
+        }
+    }
+
+    private var ebbSection: some View {
+        SoftCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("艾宾浩斯复习").font(.caption.weight(.bold)).tracking(2).foregroundStyle(.green)
+                    Spacer()
+                    Text("15天紧凑计划").font(.caption2).foregroundStyle(.secondary)
+                }
+                let due = store.ebbinghausDue
+                if due.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                        Text("今日复习已全部完成").font(.subheadline)
+                    }
+                } else {
+                    Text("今日应复习 \(due.count) 条").font(.title3.bold())
+                    let safeIdx = min(dueIndex, due.count - 1)
+                    let item = due[safeIdx]
+                    if let a = store.article(item.id) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("\(ebbinghausStepLabels[item.step]) · \(item.overdue > 0 ? "逾期\(item.overdue)天" : "今天到期")")
+                                .font(.caption).foregroundStyle(item.overdue > 0 ? Color.orange : Color.gray)
+                            Text(ebbRevealed ? a.text : a.hint)
+                                .font(ebbRevealed ? .system(size: 17, design: .serif)
+                                                  : .system(size: 24, weight: .semibold, design: .serif))
+                                .lineSpacing(8)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack {
+                                Button(ebbRevealed ? "隐藏原文" : "揭晓原文") { ebbRevealed.toggle() }
+                                    .buttonStyle(.glass)
+                                Button("跳过") { dueIndex = (safeIdx + 1) % due.count; ebbRevealed = false }
+                                    .buttonStyle(.glass)
+                                Spacer()
+                                Button("记住了") {
+                                    store.markEbbinghausDone(item.id, step: item.step)
+                                    ebbRevealed = false
+                                }
+                                .buttonStyle(.glassProminent)
+                            }
+                            Text("第 \(safeIdx + 1) / \(due.count) 条").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -909,15 +1089,16 @@ struct ReviewView: View {
 struct StudyView: View {
     @EnvironmentObject private var store: StudyStore
     let ids: [String]
+    let dayKey: String
     let onExit: () -> Void
     @State private var index: Int
 
-    private var posKey: String { "shanghan.study.pos.\(store.todayKey)" }
     private var article: Article? { index < ids.count ? store.article(ids[index]) : nil }
-    private func savePos() { UserDefaults.standard.set(index, forKey: posKey) }
+    private func savePos() { store.setStudyPos(dayKey, index) }
 
-    init(ids: [String], initialIndex: Int, onExit: @escaping () -> Void) {
+    init(ids: [String], dayKey: String, initialIndex: Int, onExit: @escaping () -> Void) {
         self.ids = ids
+        self.dayKey = dayKey
         self.onExit = onExit
         _index = State(initialValue: initialIndex)
     }
