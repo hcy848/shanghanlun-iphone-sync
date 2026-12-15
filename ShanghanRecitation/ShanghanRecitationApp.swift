@@ -1230,7 +1230,8 @@ final class TapeArticleCore: UIView {
         guard bounds.width > 1, !text.isEmpty else { ctFrame = nil; setNeedsDisplay(); return }
         let para = NSMutableParagraphStyle()
         para.lineSpacing = 10; para.lineBreakMode = .byCharWrapping
-        let font = UIFont.systemFont(ofSize: fontSize, weight: .regular, design: .serif)
+        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
+        let font = UIFont(descriptor: baseFont.fontDescriptor.withDesign(UIFontDescriptor.SystemDesign.serif) ?? baseFont.fontDescriptor, size: fontSize)
         ascent = font.ascender; descent = font.descender; leading = font.leading
         let attr = NSAttributedString(string: text, attributes: [.font: font, .paragraphStyle: para])
         let setter = CTFramesetterCreateWithAttributedString(attr as CFAttributedString)
