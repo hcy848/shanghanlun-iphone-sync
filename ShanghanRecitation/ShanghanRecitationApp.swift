@@ -31,11 +31,45 @@ struct Article: Codable, Identifiable, Hashable {
     }
 }
 
+/// LWW 操作值：时间戳(毫秒)决定胜负；on=true 勾选 / false 取消
+struct OpValue: Codable, Equatable { let ts: Int64; let on: Bool }
+/// LWW 挖空值：时间戳(毫秒)；frags 为空表示删除挖空
+struct ClozeOpValue: Codable, Equatable { let ts: Int64; let frags: [String] }
+
 struct StudyData: Codable {
     // 沿用旧字段名，兼容此前备份
     var tasksByDay: [String: [String]] = [:]
     // 挖空复习：条文 id -> 被挖空的短句片段
     var clozes: [String: [String]] = [:]
+    // 同步操作日志（LWW）：day -> 条文id -> 勾选/取消操作
+    var taskOps: [String: [String: OpValue]] = [:]
+    // 同步操作日志（LWW）：条文id -> 挖空操作
+    var clozeOps: [String: ClozeOpValue] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case tasksByDay, clozes, taskOps, clozeOps
+    }
+
+    /// 兼容旧格式备份/云端 JSON：缺失的新字段用默认值，避免解码失败
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tasksByDay = try c.decodeIfPresent([String: [String]].self, forKey: .tasksByDay) ?? [:]
+        clozes = try c.decodeIfPresent([String: [String]].self, forKey: .clozes) ?? [:]
+        taskOps = try c.decodeIfPresent([String: [String: OpValue]].self, forKey: .taskOps) ?? [:]
+        clozeOps = try c.decodeIfPresent([String: ClozeOpValue].self, forKey: .clozeOps) ?? [:]
+    }
+
+    /// 把尚未进入日志的旧数据用 ts=0 迁移进来（不丢历史）
+    mutating func migrateOpsFromLegacy() {
+        for (day, ids) in tasksByDay {
+            var dayOps = taskOps[day] ?? [:]
+            for id in ids where dayOps[id] == nil { dayOps[id] = OpValue(ts: 0, on: true) }
+            taskOps[day] = dayOps
+        }
+        for (id, frags) in clozes where clozeOps[id] == nil {
+            clozeOps[id] = ClozeOpValue(ts: 0, frags: frags)
+        }
+    }
 }
 
 /// 把原文按标点断成短句（标点留在前一句尾），供用户点选挖空
@@ -105,6 +139,8 @@ final class StudyStore: ObservableObject {
     func setCloze(_ id: String, fragments: [String]) {
         if fragments.isEmpty { data.clozes.removeValue(forKey: id) }
         else { data.clozes[id] = fragments }
+        data.clozeOps[id] = ClozeOpValue(ts: nowMs(), frags: fragments)
+        data.migrateOpsFromLegacy()
     }
     func isCloze(_ id: String, _ fragment: String) -> Bool { clozeFragments(id).contains(fragment) }
     /// 所有设过挖空的条文 id（按原文顺序）
@@ -129,18 +165,25 @@ final class StudyStore: ObservableObject {
         return out
     }
 
+    private func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
     func toggleToday(_ article: Article) {
         var ids = todayIDs
+        let on: Bool
         if let i = ids.firstIndex(of: article.id) {
-            ids.remove(at: i)
+            ids.remove(at: i); on = false
         } else {
-            ids.append(article.id)
+            ids.append(article.id); on = true
         }
         if ids.isEmpty {
             data.tasksByDay.removeValue(forKey: todayKey)
         } else {
             data.tasksByDay[todayKey] = ids
         }
+        var dayOps = data.taskOps[todayKey] ?? [:]
+        dayOps[article.id] = OpValue(ts: nowMs(), on: on)
+        data.taskOps[todayKey] = dayOps
+        data.migrateOpsFromLegacy()
     }
 
     /// 指定日期范围（含端点）内勾选过的条文 id，按日期顺序去重
@@ -227,23 +270,53 @@ struct GistPatch: Codable { let files: [String: GistFilePatch] }
 
 extension StudyData: Equatable {}
 extension StudyData {
-    /// 并集合并：两台设备各自勾选的内容全部保留，互不覆盖
+    private static func winTask(_ a: OpValue, _ b: OpValue) -> OpValue {
+        if a.ts != b.ts { return a.ts > b.ts ? a : b }
+        return (a.on && !b.on) ? a : b   // 时间戳相同则保留勾选，避免误删
+    }
+    private static func winCloze(_ a: ClozeOpValue, _ b: ClozeOpValue) -> ClozeOpValue {
+        if a.ts != b.ts { return a.ts > b.ts ? a : b }
+        return a.frags.count >= b.frags.count ? a : b
+    }
+
+    /// LWW 合并：按操作时间戳取最新状态，删除操作可跨设备传播
     static func merge(_ a: StudyData, _ b: StudyData) -> StudyData {
+        var ma = a; ma.migrateOpsFromLegacy()
+        var mb = b; mb.migrateOpsFromLegacy()
         var out = StudyData()
-        var tasks = a.tasksByDay
-        for (day, ids) in b.tasksByDay {
-            var cur = tasks[day] ?? []
-            for id in ids where !cur.contains(id) { cur.append(id) }
-            tasks[day] = cur
+
+        var taskOps: [String: [String: OpValue]] = [:]
+        for day in Set(ma.taskOps.keys).union(mb.taskOps.keys) {
+            var dayOps = ma.taskOps[day] ?? [:]
+            for (id, opB) in mb.taskOps[day] ?? [:] {
+                dayOps[id] = dayOps[id].map { winTask($0, opB) } ?? opB
+            }
+            taskOps[day] = dayOps
         }
-        out.tasksByDay = tasks
-        var cl = a.clozes
-        for (id, frags) in b.clozes {
-            var cur = cl[id] ?? []
-            for f in frags where !cur.contains(f) { cur.append(f) }
-            cl[id] = cur
+        out.taskOps = taskOps
+        var tbd: [String: [String]] = [:]
+        for (day, ops) in taskOps {
+            let ids = ops.filter { $0.value.on }.map { $0.key }
+                .sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }
+            if !ids.isEmpty { tbd[day] = ids }
         }
+        out.tasksByDay = tbd
+
+        var clozeOps: [String: ClozeOpValue] = [:]
+        for id in Set(ma.clozeOps.keys).union(mb.clozeOps.keys) {
+            let opA = ma.clozeOps[id], opB = mb.clozeOps[id]
+            switch (opA, opB) {
+            case (let x?, let y?): clozeOps[id] = winCloze(x, y)
+            case (let x?, nil): clozeOps[id] = x
+            case (nil, let y?): clozeOps[id] = y
+            default: break
+            }
+        }
+        out.clozeOps = clozeOps
+        var cl: [String: [String]] = [:]
+        for (id, op) in clozeOps where !op.frags.isEmpty { cl[id] = op.frags }
         out.clozes = cl
+
         return out
     }
 }
@@ -433,7 +506,12 @@ struct TodayView: View {
             .navigationTitle("伤寒论 · 日课")
             .navigationBarTitleDisplayMode(.large)
             .fullScreenCover(isPresented: $showingStudy) {
-                StudyView(ids: store.todayIDs) { showingStudy = false }
+                let key = "shanghan.study.pos.\(store.todayKey)"
+                let saved = UserDefaults.standard.integer(forKey: key)
+                StudyView(
+                    ids: store.todayIDs,
+                    initialIndex: min(max(0, saved), max(0, store.todayIDs.count - 1))
+                ) { showingStudy = false }
                     .environmentObject(store)
             }
         }
@@ -829,9 +907,17 @@ struct StudyView: View {
     @EnvironmentObject private var store: StudyStore
     let ids: [String]
     let onExit: () -> Void
-    @State private var index = 0
+    @State private var index: Int
 
+    private var posKey: String { "shanghan.study.pos.\(store.todayKey)" }
     private var article: Article? { index < ids.count ? store.article(ids[index]) : nil }
+    private func savePos() { UserDefaults.standard.set(index, forKey: posKey) }
+
+    init(ids: [String], initialIndex: Int, onExit: @escaping () -> Void) {
+        self.ids = ids
+        self.onExit = onExit
+        _index = State(initialValue: initialIndex)
+    }
 
     var body: some View {
         ZStack {
@@ -871,10 +957,10 @@ struct StudyView: View {
                     .scrollBounceBehavior(.basedOnSize)
 
                     HStack {
-                        Button("上一条") { index = max(0, index - 1) }
+                        Button("上一条") { index = max(0, index - 1); savePos() }
                             .buttonStyle(.glass).disabled(index == 0)
                         Spacer()
-                        Button("下一条") { if index < ids.count { index += 1 } }
+                        Button("下一条") { if index < ids.count { index += 1 }; savePos() }
                             .buttonStyle(.glass).disabled(index >= ids.count - 1)
                     }
                 } else {
@@ -897,6 +983,7 @@ struct HistoryView: View {
     @State private var exportURL: URL?
     @State private var showingExporter = false
     @State private var showingImporter = false
+    @State private var browse: BrowseSession? = nil
 
     var body: some View {
         NavigationStack {
@@ -916,7 +1003,9 @@ struct HistoryView: View {
                             )
                         } else {
                             ForEach(store.recordedDays, id: \.self) { key in
-                                DayRecordRow(key: key)
+                                DayRecordRow(key: key) { ids, idx in
+                                    browse = BrowseSession(ids: ids, index: idx)
+                                }
                             }
                         }
                     }
@@ -965,6 +1054,10 @@ struct HistoryView: View {
                     .padding(30)
                 }
             }
+            .fullScreenCover(item: $browse) { session in
+                RecordBrowseView(ids: session.ids, initialIndex: session.index) { browse = nil }
+                    .environmentObject(store)
+            }
         }
     }
 }
@@ -972,6 +1065,7 @@ struct HistoryView: View {
 struct DayRecordRow: View {
     @EnvironmentObject private var store: StudyStore
     let key: String
+    let onOpen: ([String], Int) -> Void
 
     private var displayDate: String {
         let f = DateFormatter()
@@ -995,10 +1089,8 @@ struct DayRecordRow: View {
                     .padding(.top, 4)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(articles) { article in
-                        NavigationLink {
-                            ArticleDetailView(article: article)
-                        } label: {
+                    ForEach(Array(articles.enumerated()), id: \.offset) { idx, article in
+                        Button { onOpen(articles.map(\.id), idx) } label: {
                             DayRecordRowArticle(article: article)
                         }
                         .buttonStyle(.plain)
@@ -1051,5 +1143,106 @@ struct DayRecordRowArticle: View {
             Color(uiColor: .secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
+    }
+}
+
+// MARK: - 记录页逐条浏览（像背诵页：一次返回、上一条/下一条）
+
+struct BrowseSession: Identifiable {
+    let id = UUID()
+    let ids: [String]
+    let index: Int
+}
+
+struct RecordBrowseView: View {
+    @EnvironmentObject private var store: StudyStore
+    let ids: [String]
+    let onExit: () -> Void
+    @State private var index: Int
+    @State private var showingCloze = false
+
+    private var article: Article? { index < ids.count ? store.article(ids[index]) : nil }
+
+    init(ids: [String], initialIndex: Int, onExit: @escaping () -> Void) {
+        self.ids = ids
+        self.onExit = onExit
+        _index = State(initialValue: min(max(0, initialIndex), max(0, ids.count - 1)))
+    }
+
+    var body: some View {
+        ZStack {
+            PageBackground()
+            VStack(spacing: 16) {
+                HStack {
+                    Button("‹ 返回") { onExit() }.buttonStyle(.glass)
+                    Spacer()
+                    Text("记录回看").font(.caption.weight(.semibold)).tracking(1)
+                    Spacer()
+                    Text("\(min(index + 1, ids.count))/\(ids.count)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                if let article {
+                    ScrollView {
+                        SoftCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("\(article.id).")
+                                        .font(.largeTitle.bold().monospacedDigit())
+                                        .foregroundStyle(.green)
+                                    Text(article.section).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if !article.formulas.isEmpty {
+                                    Text("方剂：" + article.formulas.joined(separator: "、"))
+                                        .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
+                                }
+                                Text(article.text)
+                                    .font(.system(size: 19, design: .serif)).lineSpacing(10)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Button {
+                                    store.toggleToday(article)
+                                } label: {
+                                    Label(
+                                        store.isSelectedToday(article.id) ? "移出今日" : "加入今日背诵",
+                                        systemImage: store.isSelectedToday(article.id) ? "minus.circle" : "plus.circle"
+                                    ).frame(maxWidth: .infinity).padding(.vertical, 5)
+                                }
+                                .buttonStyle(.glassProminent)
+
+                                Button {
+                                    showingCloze = true
+                                } label: {
+                                    Label(
+                                        store.clozeFragments(article.id).isEmpty
+                                            ? "设置挖空（自选要遮住的短句）"
+                                            : "编辑挖空（已选 \(store.clozeFragments(article.id).count) 处）",
+                                        systemImage: "text.badge.minus"
+                                    ).frame(maxWidth: .infinity).padding(.vertical, 5)
+                                }
+                                .buttonStyle(.glass)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                    .scrollBounceBehavior(.basedOnSize)
+
+                    HStack {
+                        Button("上一条") { index = max(0, index - 1) }
+                            .buttonStyle(.glass).disabled(index == 0)
+                        Spacer()
+                        Button("下一条") { if index < ids.count { index += 1 } }
+                            .buttonStyle(.glass).disabled(index >= ids.count - 1)
+                    }
+                } else {
+                    Spacer()
+                }
+            }
+            .padding()
+        }
+        .sheet(isPresented: $showingCloze) {
+            if let article { ClozeEditorView(article: article).environmentObject(store) }
+        }
     }
 }
